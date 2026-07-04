@@ -36,39 +36,27 @@ pub struct VoiceChatApp {
     pub is_exiting: bool,
     #[allow(dead_code)]
     pub tray_icon: Option<tray_icon::TrayIcon>,
-    pub update_status: Arc<Mutex<Option<String>>>,
+    /// WinAPI show sonrası eframe state'ini senkronize etmek için
+    pub show_request: Arc<AtomicBool>,
 }
 
 impl eframe::App for VoiceChatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.is_exiting {
-                // Let the app close
+                // Tamamen kapat
             } else {
+                // X'e basınca sistem tepsisine küçüt
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.is_visible = false;
             }
         }
 
-        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            if event.id.as_ref() == "quit" {
-                self.is_exiting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if event.id.as_ref() == "show_hide" {
-                self.is_visible = !self.is_visible;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.is_visible));
-            }
-        }
-
-        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            match event {
-                tray_icon::TrayIconEvent::Click { .. } | tray_icon::TrayIconEvent::DoubleClick { .. } => {
-                    self.is_visible = !self.is_visible;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.is_visible));
-                }
-                _ => {}
-            }
+        // WinAPI ile gösterildiğinde eframe state'ini güncelle
+        if self.show_request.swap(false, Ordering::SeqCst) {
+            self.is_visible = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
 
         ctx.request_repaint_after(Duration::from_millis(200));
@@ -109,46 +97,6 @@ impl eframe::App for VoiceChatApp {
                     if ui.button("Odaya Katıl").clicked() {
                         self.state = AppState::InRoom(format!("{} odasına bağlanılıyor...", self.target_ip));
                         self.start_room(false);
-                    }
-
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Mevcut Sürüm: v{}", env!("CARGO_PKG_VERSION")));
-                        if ui.button("Güncellemeleri Kontrol Et").clicked() {
-                            let status_clone = self.update_status.clone();
-                            let current_version = env!("CARGO_PKG_VERSION").to_string();
-                            *status_clone.lock().unwrap() = Some("Kontrol ediliyor...".to_string());
-                            
-                            std::thread::spawn(move || {
-                                let url = "https://api.github.com/repos/kubilayguler/p2p-voice-chat/releases/latest";
-                                // GitHub requires a User-Agent header
-                                match ureq::get(url).set("User-Agent", "p2p-voice-chat-updater").call() {
-                                    Ok(response) => {
-                                        if let Ok(json) = response.into_json::<serde_json::Value>() {
-                                            if let Some(tag_name) = json.get("tag_name").and_then(|t| t.as_str()) {
-                                                let latest_version = tag_name.trim_start_matches('v');
-                                                if latest_version != current_version {
-                                                    *status_clone.lock().unwrap() = Some(format!("Yeni sürüm mevcut: {}", tag_name));
-                                                } else {
-                                                    *status_clone.lock().unwrap() = Some("Sürümünüz güncel!".to_string());
-                                                }
-                                            } else {
-                                                *status_clone.lock().unwrap() = Some("Sürüm bilgisi alınamadı.".to_string());
-                                            }
-                                        } else {
-                                            *status_clone.lock().unwrap() = Some("Yanıt okunamadı.".to_string());
-                                        }
-                                    }
-                                    Err(_) => {
-                                        *status_clone.lock().unwrap() = Some("Bağlantı hatası.".to_string());
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    
-                    if let Some(status) = self.update_status.lock().unwrap().as_ref() {
-                        ui.label(egui::RichText::new(status).color(egui::Color32::YELLOW));
                     }
                 }
                 

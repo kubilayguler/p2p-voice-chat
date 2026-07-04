@@ -9,10 +9,33 @@ use audio::get_audio_devices;
 use network::run_network_loop;
 
 use eframe::egui;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tokio::sync::mpsc as tokio_mpsc;
+
+const WINDOW_TITLE: &str = "P2P Sesli Sohbet Pro";
+
+/// Windows API aracılığıyla pencereyi öne getir.
+/// Bu, eframe'in update() döngüsünden bağımsız çalışır.
+fn bring_window_to_front() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    let title: Vec<u16> = OsStr::new(WINDOW_TITLE)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let hwnd = winapi::um::winuser::FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            // Pencereyi göster ve en öne getir
+            winapi::um::winuser::ShowWindow(hwnd, winapi::um::winuser::SW_RESTORE);
+            winapi::um::winuser::SetForegroundWindow(hwnd);
+        }
+    }
+}
 
 fn main() -> eframe::Result<()> {
     let (tx_cmd, rx_cmd) = tokio_mpsc::unbounded_channel();
@@ -32,9 +55,9 @@ fn main() -> eframe::Result<()> {
     });
 
     let tray_menu = tray_icon::menu::Menu::new();
-    let show_hide_i = tray_icon::menu::MenuItem::with_id("show_hide", "Gizle / Göster", true, None);
+    let show_i = tray_icon::menu::MenuItem::with_id("show_hide", "Göster", true, None);
     let quit_i = tray_icon::menu::MenuItem::with_id("quit", "Çık", true, None);
-    let _ = tray_menu.append(&show_hide_i);
+    let _ = tray_menu.append(&show_i);
     let _ = tray_menu.append(&tray_icon::menu::PredefinedMenuItem::separator());
     let _ = tray_menu.append(&quit_i);
 
@@ -48,10 +71,10 @@ fn main() -> eframe::Result<()> {
             let dist = (dx * dx + dy * dy).sqrt();
             if dist < 12.0 {
                 let idx = ((y * width + x) * 4) as usize;
-                rgba[idx] = 230;     // R
-                rgba[idx + 1] = 50;  // G
-                rgba[idx + 2] = 50;  // B
-                rgba[idx + 3] = 255; // A
+                rgba[idx] = 230;
+                rgba[idx + 1] = 50;
+                rgba[idx + 2] = 50;
+                rgba[idx + 3] = 255;
             }
         }
     }
@@ -59,7 +82,7 @@ fn main() -> eframe::Result<()> {
 
     let tray_icon = tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
-        .with_tooltip("P2P Sesli Sohbet Pro")
+        .with_tooltip(WINDOW_TITLE)
         .with_icon(icon)
         .build()
         .ok();
@@ -72,14 +95,43 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "P2P Sesli Sohbet Pro",
+        WINDOW_TITLE,
         options,
         Box::new(|cc| {
             let ctx = cc.egui_ctx.clone();
-            std::thread::spawn(move || {
+            let show_request = Arc::new(AtomicBool::new(false));
+            let show_request_bg = show_request.clone();
+
+            // Arka plan thread'i: tepsi olaylarını dinler.
+            // WinAPI ile pencereyi hemen gösterir (eframe uyurken de çalışır),
+            // aynı zamanda show_request bayrağı ile eframe state'ini senkronize eder.
+            thread::spawn(move || {
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    ctx.request_repaint();
+                    thread::sleep(std::time::Duration::from_millis(50));
+
+                    // Menü olaylarını oku (sağ tık menüsü)
+                    if let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+                        match event.id.as_ref() {
+                            "quit" => std::process::exit(0),
+                            "show_hide" => {
+                                bring_window_to_front();
+                                show_request_bg.store(true, Ordering::SeqCst);
+                                ctx.request_repaint();
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Simge tıklama olayları — sadece ÇİFT sol tık gösterir
+                    if let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+                        if let tray_icon::TrayIconEvent::DoubleClick {
+                            button: tray_icon::MouseButton::Left, ..
+                        } = event {
+                            bring_window_to_front();
+                            show_request_bg.store(true, Ordering::SeqCst);
+                            ctx.request_repaint();
+                        }
+                    }
                 }
             });
 
@@ -100,7 +152,7 @@ fn main() -> eframe::Result<()> {
                 is_visible: true,
                 is_exiting: false,
                 tray_icon,
-                update_status: Arc::new(Mutex::new(None)),
+                show_request,
             })
         }),
     )
