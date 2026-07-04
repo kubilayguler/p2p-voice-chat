@@ -24,8 +24,8 @@ The application utilizes a **Signaling-Assisted UDP Hole Punching** architecture
 
 Projeye yapılan son güncellemeler ve eklenen özellikler:
 
-1. **Ses Seviyesi İyileştirmeleri (%0 - %200):**
-   - Ses seviyesi ayarı `0 - 200` aralığına çıkarıldı (100 normal seviyeyi, 200 ise %200 yükseltilmiş sesi temsil eder).
+1. **Ses Seviyesi İyileştirmeleri (%0 - %400):**
+   - Ses seviyesi üstel olarak artan bir kazanç çarpanı (%400'e kadar) ile güncellendi.
    - Ses seviyesi çarpanı uygulandıktan sonra oluşabilecek ses bozulmalarını engellemek amacıyla ses örnekleri `[-1.0, 1.0]` aralığına güvenli şekilde sınırlandırıldı (`.clamp(-1.0, 1.0)`).
    - Arayüzdeki ses kaydırıcısı yüzde simgesiyle (`%`) güncellendi.
 
@@ -39,3 +39,13 @@ Projeye yapılan son güncellemeler ve eklenen özellikler:
    - Odadaki katılımcıların mikrofon durumları ağ üzerinden eşzamanlı olarak senkronize edilir.
    - Mikrofonunu kapatan bir katılımcının isminin yanında kırmızı renkli `🔇 Mikrofon Kapalı` uyarısı/ikonu belirir.
 
+4. **Otomatik Release ve Güncelleme Kontrolü:**
+   - GitHub Actions entegrasyonu ile main branch'ine yapılan push'lar sonrasında otomatik release oluşturulur.
+   - Uygulama içerisine sürüm kontrol etme butonu yerleştirildi.
+
+---
+
+## 📥 Kurulum ve Çalıştırma
+1. Sağ tarafta **Releases** kısmına gidin.
+2. En güncel sürümün altındaki `p2p_voice_chat.exe` dosyasını indirip çalıştırın.
+3. Diğer katılımcılarla aynı oda ismini yazarak sesli sohbete bağlanın.
