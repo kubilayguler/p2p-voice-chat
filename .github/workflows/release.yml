@@ -18,19 +18,6 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      # CMake 4.0 broke compatibility with the old opus bundled CMakeLists.txt.
-      # We download cmake 3.31 and prepend it to PATH so cargo uses it for building audiopus_sys.
-      - name: Setup CMake 3.31 (opus bundled build compatibility)
-        run: |
-          $version = "3.31.7"
-          $url = "https://github.com/Kitware/CMake/releases/download/v$version/cmake-$version-windows-x86_64.zip"
-          curl.exe -L $url -o cmake.zip
-          Expand-Archive cmake.zip -DestinationPath "$env:USERPROFILE\cmake"
-          "$env:USERPROFILE\cmake\cmake-$version-windows-x86_64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      - name: Verify cmake version
-        run: cmake --version
-
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
@@ -38,6 +25,35 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      # Download all crates so we can find and patch the source files
+      - name: Fetch dependencies
+        run: cargo fetch
+
+      # CMake 4.0 dropped support for cmake_minimum_required < 3.5.
+      # audiopus_sys 0.2.2 bundles an old version of opus that declares cmake 2.x.
+      # We patch the file directly in the cargo registry cache before building.
+      - name: Patch audiopus_sys bundled opus for CMake 4.x
+        shell: pwsh
+        run: |
+          $base = "$env:USERPROFILE\.cargo\registry\src"
+          $files = Get-ChildItem -Path $base -Filter "CMakeLists.txt" -Recurse -ErrorAction SilentlyContinue |
+                   Where-Object { $_.FullName -like "*audiopus_sys*" }
+          if ($files.Count -eq 0) {
+            Write-Host "No audiopus_sys CMakeLists.txt found - nothing to patch"
+          }
+          foreach ($file in $files) {
+            $content = [System.IO.File]::ReadAllText($file.FullName)
+            if ($content -match 'cmake_minimum_required') {
+              $patched = [System.Text.RegularExpressions.Regex]::Replace(
+                $content,
+                '(?m)^cmake_minimum_required\s*\([^)]*\)',
+                'cmake_minimum_required(VERSION 3.5)'
+              )
+              [System.IO.File]::WriteAllText($file.FullName, $patched)
+              Write-Host "Patched: $($file.FullName)"
+            }
+          }
 
       - name: Build Release
         run: cargo build --release
