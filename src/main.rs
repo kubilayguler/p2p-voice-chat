@@ -4,7 +4,7 @@ mod app;
 mod audio;
 mod network;
 
-use app::{AppState, VoiceChatApp};
+use app::{AppState, VoiceChatApp, read_saved_nick};
 use audio::get_audio_devices;
 use network::run_network_loop;
 
@@ -89,7 +89,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([450.0, 480.0])
+            .with_inner_size([450.0, 500.0])
             .with_close_button(true),
         ..Default::default()
     };
@@ -126,7 +126,8 @@ fn main() -> eframe::Result<()> {
                     if let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
                         if let tray_icon::TrayIconEvent::DoubleClick {
                             button: tray_icon::MouseButton::Left, ..
-                        } = event {
+                        } = event
+                        {
                             bring_window_to_front();
                             show_request_bg.store(true, Ordering::SeqCst);
                             ctx.request_repaint();
@@ -135,10 +136,20 @@ fn main() -> eframe::Result<()> {
                 }
             });
 
+            // Kaydedilmiş nick'e göre başlangıç state'ini belirle:
+            // Nick varsa → direkt Menu, yoksa → NickEntry (ilk çalıştırma)
+            let saved_nick = read_saved_nick();
+            let (initial_state, initial_nick) = match saved_nick {
+                Some(nick) => (AppState::Menu, nick),
+                None => (AppState::NickEntry, String::new()),
+            };
+
             Box::new(VoiceChatApp {
-                state: AppState::Menu,
-                target_ip: "bizim_oda".to_string(),
-                port: "bizim_oda".to_string(),
+                state: initial_state,
+                nick: initial_nick,
+                nick_input: String::new(),
+                target_ip: String::new(),
+                port: String::new(),
                 tx_cmd,
                 is_muted: Arc::new(AtomicBool::new(false)),
                 volume: Arc::new(Mutex::new(1.0)),
