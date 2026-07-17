@@ -17,7 +17,7 @@ pub struct UpdateResponse {
 }
 
 pub async fn check_for_updates() -> Option<UpdateResponse> {
-    let base_url = option_env!("UPDATE_SERVER_URL").unwrap_or("http://localhost:80/update");
+    let base_url = env!("UPDATE_SERVER_URL");
     let update_url = format!("{}?current_version={}", base_url, CURRENT_VERSION);
     
     let client = Client::new();
