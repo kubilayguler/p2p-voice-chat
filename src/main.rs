@@ -3,8 +3,9 @@
 mod app;
 mod audio;
 mod network;
+mod updater;
 
-use app::{AppState, VoiceChatApp, read_saved_nick};
+use app::{AppState, VoiceChatApp};
 use audio::get_audio_devices;
 use network::run_network_loop;
 
@@ -38,6 +39,10 @@ fn bring_window_to_front() {
 }
 
 fn main() -> eframe::Result<()> {
+    if std::path::Path::new("updater.bat").exists() {
+        let _ = std::fs::remove_file("updater.bat");
+    }
+
     let (tx_cmd, rx_cmd) = tokio_mpsc::unbounded_channel();
     let participants = Arc::new(Mutex::new(Vec::new()));
     let public_ip = Arc::new(Mutex::new(String::new()));
@@ -89,7 +94,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([450.0, 500.0])
+            .with_inner_size([800.0, 600.0])
+            .with_min_inner_size([800.0, 600.0])
             .with_close_button(true),
         ..Default::default()
     };
@@ -102,6 +108,7 @@ fn main() -> eframe::Result<()> {
             let show_request = Arc::new(AtomicBool::new(false));
             let show_request_bg = show_request.clone();
 
+            let ctx_bg = ctx.clone();
             // Arka plan thread'i: tepsi olaylarını dinler.
             // WinAPI ile pencereyi hemen gösterir (eframe uyurken de çalışır),
             // aynı zamanda show_request bayrağı ile eframe state'ini senkronize eder.
@@ -116,7 +123,7 @@ fn main() -> eframe::Result<()> {
                             "show_hide" => {
                                 bring_window_to_front();
                                 show_request_bg.store(true, Ordering::SeqCst);
-                                ctx.request_repaint();
+                                ctx_bg.request_repaint();
                             }
                             _ => {}
                         }
@@ -130,24 +137,65 @@ fn main() -> eframe::Result<()> {
                         {
                             bring_window_to_front();
                             show_request_bg.store(true, Ordering::SeqCst);
-                            ctx.request_repaint();
+                            ctx_bg.request_repaint();
                         }
                     }
                 }
             });
 
-            // Kaydedilmiş nick'e göre başlangıç state'ini belirle:
-            // Nick varsa → direkt Menu, yoksa → NickEntry (ilk çalıştırma)
-            let saved_nick = read_saved_nick();
-            let (initial_state, initial_nick) = match saved_nick {
-                Some(nick) => (AppState::Menu, nick),
-                None => (AppState::NickEntry, String::new()),
-            };
+            // Update task
+            let update_status_text = Arc::new(Mutex::new(String::from("Güncellemeler kontrol ediliyor...")));
+            let update_progress = Arc::new(Mutex::new(None));
+            let (tx_update, rx_update) = std::sync::mpsc::channel();
+            
+            let status_clone = update_status_text.clone();
+            let progress_clone = update_progress.clone();
+            
+            let ctx_clone = ctx.clone();
+            thread::spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    if let Some(info) = crate::updater::check_for_updates().await {
+                        *status_clone.lock().unwrap() = format!("Yeni sürüm bulundu (v{}). İndiriliyor...", info.version);
+                        ctx_clone.request_repaint();
+                        
+                        let (tx_prog, mut rx_prog) = tokio::sync::mpsc::channel(100);
+                        
+                        let prog_clone2 = progress_clone.clone();
+                        let ctx_clone2 = ctx_clone.clone();
+                        tokio::spawn(async move {
+                            while let Some(p) = rx_prog.recv().await {
+                                *prog_clone2.lock().unwrap() = Some(p);
+                                ctx_clone2.request_repaint();
+                            }
+                        });
+                        
+                        if let Err(e) = crate::updater::download_and_install(info.download_url, tx_prog).await {
+                            *status_clone.lock().unwrap() = format!("Güncelleme hatası: {}", e);
+                            ctx_clone.request_repaint();
+                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            let _ = tx_update.send(false);
+                            ctx_clone.request_repaint();
+                        }
+                    } else {
+                        let _ = tx_update.send(false);
+                        ctx_clone.request_repaint();
+                    }
+                });
+            });
 
             Box::new(VoiceChatApp {
-                state: initial_state,
-                nick: initial_nick,
+                state: AppState::Updating,
+                nick: String::new(),
                 nick_input: String::new(),
+                show_create_modal: false,
+                create_focus_given: false,
+                room_name_input: String::new(),
+                show_join_modal: false,
+                join_focus_given: false,
+                join_room_input: String::new(),
+                discovered_rooms: Vec::new(),
+                selected_discovered_room: None,
                 target_ip: String::new(),
                 port: String::new(),
                 tx_cmd,
@@ -164,6 +212,9 @@ fn main() -> eframe::Result<()> {
                 is_exiting: false,
                 tray_icon,
                 show_request,
+                update_status_text,
+                update_progress,
+                rx_update: Some(rx_update),
             })
         }),
     )

@@ -55,6 +55,13 @@ jobs:
             }
           }
 
+      - name: Update Cargo.toml version
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          $toml = $toml -replace 'version = "0.1.0"', 'version = "0.0.${{ github.run_number }}"'
+          Set-Content Cargo.toml $toml
+
       - name: Build Release
         run: cargo build --release
 

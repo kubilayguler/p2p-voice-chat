@@ -6,8 +6,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc as tokio_mpsc;
 use std::sync::mpsc as std_mpsc;
 
-/// AWS signaling sunucusu (hole-punch koordinatörü)
-const AWS_SIGNALING_SERVER: &str = "52.59.232.233:5555";
+/// AWS signaling sunucusu (hole-punch koordinatörü).
+/// Adres kaynak kodda değil, derleme zamanında `.env` dosyasından okunur.
+/// Build script (`build.rs`) bu değeri `cargo:rustc-env` olarak iletir.
+const AWS_SIGNALING_SERVER: &str = env!("SIGNALING_SERVER");
 
 /// Agresif hole punching: her bağlantı girişiminde gönderilecek HELLO paketi sayısı.
 /// 30 paket × 200ms = 6 saniyelik deneme penceresi.
@@ -50,15 +52,76 @@ struct ClientInfo {
     nick: String,
 }
 
-// ── Yardımcı: Yerel IP Tespiti ─────────────────────────────────────────────────
+// ── Yardımcı: Dual-stack Socket & Yerel IP Tespiti ───────────────────────────────
 
-/// Cihazın yerel ağ (LAN) IP adresini tespit eder.
-/// 8.8.8.8 yönlendirme hilesi: gerçek I/O yapmaz, sadece routing tablosuna bakar.
-/// Başarısız olursa None döner (kablosuz bağlı değil, VPN vs.).
-fn get_local_ip() -> Option<std::net::IpAddr> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    Some(socket.local_addr().ok()?.ip())
+/// UDP soketi bağlar.
+///
+/// Windows'ta IPv6 dual-stack soketi ile IPv4 adresine `send_to` yapılamıyor
+/// (os error 10014). Bu yüzden IPv4 soketi kullanıyoruz.
+/// IPv6 yerel adresler `get_local_ip_v6()` ile tespit edilip signaling sunucusuna
+/// raporlanır; karşı taraf IPv6 adresi dönerse `send_to` ile denenir (sessizce başarısız olursa IPv4 devam eder).
+async fn bind_dual_stack() -> std::io::Result<UdpSocket> {
+    UdpSocket::bind("0.0.0.0:0").await
+}
+
+/// IPv4 yerel adres (routing hilesi — gerçek I/O yok).
+fn get_local_ip_v4() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("8.8.8.8:80").ok()?;
+    Some(s.local_addr().ok()?.ip())
+}
+
+/// IPv6 yerel adresini tespit eder.
+/// Önce internet yönlendirmesini test eder, başarısız olursa yerel ağ adaptörlerindeki
+/// ilk geçerli IPv6 adresini (link-local veya global) döner.
+fn get_local_ip_v6() -> Option<std::net::IpAddr> {
+    // 1. Yol: Genel internet çıkışını dene (Routing tablosu)
+    if let Ok(s) = std::net::UdpSocket::bind("[::]:0") {
+        if s.connect("[2001:4860:4860::8888]:80").is_ok() {
+            if let Ok(addr) = s.local_addr() {
+                let ip = addr.ip();
+                if !ip.is_loopback() {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+
+    // 2. Yol: Bilgisayardaki tüm ağ arayüzlerini tarayarak geçerli bir IPv6 adresi bul (Fallback)
+    // std::net üzerinden doğrudan listelenemediği için geçici bir UDP soketinin bağlanma tablosuyla test edilir.
+    if let Ok(s) = std::net::UdpSocket::bind("[::]:0") {
+        // Link-local multicast grubunu hedefleyerek yerel arayüz adresini çekmeye çalış
+        if s.connect("[ff02::1]:80").is_ok() {
+            if let Ok(addr) = s.local_addr() {
+                let ip = addr.ip();
+                if !ip.is_loopback() && (ip.is_ipv6() && !ip.is_multicast()) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Hem IPv4 hem IPv6 yerel adreslerini `ip:port` (ya da `[ipv6]:port`) olarak döndürür.
+/// Signaling sunucusuna `;` ile birleştirilmiş olarak gönderilir.
+fn get_local_addrs(port: u16) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(v4) = get_local_ip_v4() {
+        parts.push(format!("{}:{}", v4, port));
+    }
+    if let Some(v6) = get_local_ip_v6() {
+        parts.push(format!("[{}]:{}", v6, port));
+    }
+    parts.join(";")
+}
+
+/// `"addr1;addr2;addr3"` → Vec<SocketAddr> (parse edilemeyen atlanır, pub_addr ile aynı olanlar da)
+fn parse_addr_list(s: &str, exclude: SocketAddr) -> Vec<SocketAddr> {
+    s.split(';')
+        .filter_map(|part| part.trim().parse::<SocketAddr>().ok())
+        .filter(|&a| a != exclude)
+        .collect()
 }
 
 // ── Ana Ağ Döngüsü ─────────────────────────────────────────────────────────────
@@ -107,14 +170,15 @@ pub async fn run_network_loop(
                     match cmd {
                         AppCommand::Host { port, nick, rx_mic, tx_speaker } => {
                             local_nick = nick.clone();
-                            match UdpSocket::bind("0.0.0.0:0").await {
+                            match bind_dual_stack().await {
                                 Ok(s) => {
-                                    // Yerel IP ve portu al → sunucuya bildir (LAN bağlantısı için)
+                                    // Yerel IP'leri topla (IPv4 + IPv6) → sunucuya bildir
                                     let local_port = s.local_addr().map(|a| a.port()).unwrap_or(0);
-                                    let reg_msg = if let Some(local_ip) = get_local_ip() {
-                                        format!("REGISTER:{}|{}:{}", port, local_ip, local_port)
-                                    } else {
+                                    let local_addrs = get_local_addrs(local_port);
+                                    let reg_msg = if local_addrs.is_empty() {
                                         format!("REGISTER:{}", port)
+                                    } else {
+                                        format!("REGISTER:{}|{}", port, local_addrs)
                                     };
 
                                     match s.send_to(reg_msg.as_bytes(), AWS_SIGNALING_SERVER).await {
@@ -132,8 +196,11 @@ pub async fn run_network_loop(
                                             tx_speaker_opt = Some(tx_speaker);
                                             *shared_participants.lock().unwrap() =
                                                 vec![self_display(&local_nick, local_muted)];
-                                            *public_ip_store.lock().unwrap() =
-                                                format!("✅ Oda açıldı: {}", port);
+                                            *public_ip_store.lock().unwrap() = if local_addrs.is_empty() {
+                                                format!("✅ Oda açıldı: {}", port)
+                                            } else {
+                                                format!("✅ Oda açıldı: {}  -  Local: {}", port, local_addrs.replace(';', " · "))
+                                            };
                                         }
                                         Err(e) => {
                                             *public_ip_store.lock().unwrap() =
@@ -150,14 +217,15 @@ pub async fn run_network_loop(
 
                         AppCommand::Join { addr, nick, rx_mic, tx_speaker } => {
                             local_nick = nick.clone();
-                            match UdpSocket::bind("0.0.0.0:0").await {
+                            match bind_dual_stack().await {
                                 Ok(s) => {
-                                    // Yerel IP ve portu al → sunucuya bildir (host'un LAN punch'ı için)
+                                    // Yerel IP'leri topla (IPv4 + IPv6) → sunucuya bildir
                                     let local_port = s.local_addr().map(|a| a.port()).unwrap_or(0);
-                                    let query_msg = if let Some(local_ip) = get_local_ip() {
-                                        format!("QUERY:{}|{}:{}", addr, local_ip, local_port)
-                                    } else {
+                                    let local_addrs = get_local_addrs(local_port);
+                                    let query_msg = if local_addrs.is_empty() {
                                         format!("QUERY:{}", addr)
+                                    } else {
+                                        format!("QUERY:{}|{}", addr, local_addrs)
                                     };
 
                                     match s.send_to(query_msg.as_bytes(), AWS_SIGNALING_SERVER).await {
@@ -293,11 +361,11 @@ pub async fn run_network_loop(
                         // ── Signaling Sunucusu Mesajı ──────────────────────────
 
                         if msg_str.starts_with("HOST_INFO:") {
-                            // Yeni format: HOST_INFO:<public_addr>|<local_addr>
-                            // Eski format: HOST_INFO:<public_addr>
+                            // Format: HOST_INFO:<public_addr>|<local1>;<local2>;...
+                            // Eski format (backward compat): HOST_INFO:<public_addr>
                             signaling_deadline = None;
                             let info_str = msg_str.trim_start_matches("HOST_INFO:").trim();
-                            let (public_str, local_opt) = split_addr_at_pipe(info_str);
+                            let (public_str, local_str) = split_at_pipe(info_str);
 
                             if let Ok(pub_addr) = public_str.parse::<SocketAddr>() {
                                 target_peer = Some(pub_addr);
@@ -305,20 +373,15 @@ pub async fn run_network_loop(
                                 punch_targets.clear();
                                 punch_targets.push(pub_addr);
 
-                                // Local adres varsa ve public'ten farklıysa ekle
-                                // → Aynı LAN'daysa bu direkt bağlantıyı sağlar
-                                if let Some(local_str) = local_opt {
-                                    if let Ok(local_addr) = local_str.parse::<SocketAddr>() {
-                                        if local_addr != pub_addr {
-                                            punch_targets.push(local_addr);
-                                        }
-                                    }
+                                // Tüm local adresleri punch hedeflerine ekle (IPv4 + IPv6)
+                                for local_addr in parse_addr_list(local_str, pub_addr) {
+                                    punch_targets.push(local_addr);
                                 }
 
                                 punch_remaining = HOLE_PUNCH_ATTEMPTS;
                                 let target_count = punch_targets.len();
                                 *public_ip_store.lock().unwrap() = if target_count > 1 {
-                                    "🔗 Bağlantı kuruluyor (LAN + internet deneniyor)...".to_string()
+                                    format!("🔗 Bağlantı kuruluyor ({} adres deneniyor)...", target_count)
                                 } else {
                                     "🔗 Bağlantı kuruluyor...".to_string()
                                 };
@@ -330,22 +393,16 @@ pub async fn run_network_loop(
                                 }
                             }
                         } else if msg_str.starts_with("CLIENT_INFO:") {
-                            // Yeni format: CLIENT_INFO:<public_addr>|<local_addr>
-                            // Eski format: CLIENT_INFO:<public_addr>
+                            // Format: CLIENT_INFO:<public_addr>|<local1>;<local2>;...
                             let info_str = msg_str.trim_start_matches("CLIENT_INFO:").trim();
-                            let (public_str, local_opt) = split_addr_at_pipe(info_str);
+                            let (public_str, local_str) = split_at_pipe(info_str);
 
                             if let Ok(pub_addr) = public_str.parse::<SocketAddr>() {
-                                // Her iki adrese de punch yap (public + local)
                                 punch_targets.clear();
                                 punch_targets.push(pub_addr);
 
-                                if let Some(local_str) = local_opt {
-                                    if let Ok(local_addr) = local_str.parse::<SocketAddr>() {
-                                        if local_addr != pub_addr {
-                                            punch_targets.push(local_addr);
-                                        }
-                                    }
+                                for local_addr in parse_addr_list(local_str, pub_addr) {
+                                    punch_targets.push(local_addr);
                                 }
 
                                 punch_remaining = HOLE_PUNCH_ATTEMPTS;
@@ -485,12 +542,12 @@ pub async fn run_network_loop(
             // ── Host: Signaling Sunucusuna Yeniden Kayıt ──────────────────────
             _ = signaling_register_interval.tick(), if is_host && socket.is_some() => {
                 if let (Some(ref room_id), Some(s)) = (current_room_id.as_ref(), socket.as_ref()) {
-                    // Yeniden kayıtta da local IP'yi gönder
                     let local_port = s.local_addr().map(|a| a.port()).unwrap_or(0);
-                    let reg_msg = if let Some(local_ip) = get_local_ip() {
-                        format!("REGISTER:{}|{}:{}", room_id, local_ip, local_port)
-                    } else {
+                    let local_addrs = get_local_addrs(local_port);
+                    let reg_msg = if local_addrs.is_empty() {
                         format!("REGISTER:{}", room_id)
+                    } else {
+                        format!("REGISTER:{}|{}", room_id, local_addrs)
                     };
                     let _ = s.send_to(reg_msg.as_bytes(), AWS_SIGNALING_SERVER).await;
                 }
@@ -585,30 +642,39 @@ fn parse_mute_message(rest: &str) -> (bool, &str) {
     (rest.trim().parse::<bool>().unwrap_or(false), "Misafir")
 }
 
-/// Signaling mesajlarındaki "<public>|<local>" formatını parse eder.
-/// Pipe yoksa local = None döner.
-fn split_addr_at_pipe(s: &str) -> (&str, Option<&str>) {
+/// `"<public>|<local1>;<local2>"` → `("<public>", "<local1>;<local2>")`
+/// Pipe yoksa sağ taraf boş string döner.
+fn split_at_pipe(s: &str) -> (&str, &str) {
     if let Some(pos) = s.find('|') {
-        (&s[..pos], Some(&s[pos + 1..]))
+        (&s[..pos], &s[pos + 1..])
     } else {
-        (s, None)
+        (s, "")
     }
 }
 
-/// IP adresinin yerel ağ (RFC1918 / link-local) adresi olup olmadığını kontrol eder.
+/// IP adresinin yerel ağ adresi olup olmadığını kontrol eder.
+/// IPv4: RFC1918 private + link-local + loopback
+/// IPv6: loopback (::1) + link-local (fe80::/10) + ULA (fc00::/7)
 fn is_local_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             v4.is_private() || v4.is_link_local() || v4.is_loopback()
         }
-        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() { return true; }
+            // fe80::/10 link-local
+            if v6.is_unicast_link_local() { return true; }
+            // fc00::/7 ULA (Unique Local Address)
+            let first = v6.octets()[0];
+            first == 0xfc || first == 0xfd
+        }
     }
 }
 
 /// Host'tan gelen LIST mesajını parse eder ve shared_participants'ı günceller.
 ///
-/// Yeni format: `LIST:<host_muted>:<host_nick>|<ip:port:nick:muted,...>`
-/// Eski format (backward compat): `LIST:<host_muted>:<ip:port:muted,...>`
+/// Format: `LIST:<host_muted>:<host_nick>|<nick>:<muted>,...`
+/// (IPv6 uyumlu — addr bilgisi taşınmaz, sadece nick:muted)
 fn parse_list_message(
     list_content: &str,
     shared: &Arc<Mutex<Vec<String>>>,
@@ -618,7 +684,6 @@ fn parse_list_message(
     let mut parsed: Vec<String> = Vec::new();
 
     if let Some(pipe_pos) = list_content.find('|') {
-        // ── Yeni Format ───────────────────────────────────────────────────────
         let meta = &list_content[..pipe_pos];
         let clients_str = &list_content[pipe_pos + 1..];
 
@@ -634,49 +699,29 @@ fn parse_list_message(
 
         for entry in clients_str.split(',') {
             if entry.is_empty() { continue; }
-            // Format: <ip>:<port>:<nick>:<muted>
-            let parts: Vec<&str> = entry.split(':').collect();
-            if parts.len() >= 4 {
-                let nick = parts[2];
-                if nick == local_nick { continue; } // Kendini listede gösterme
-                let is_muted: bool = parts[3].parse().unwrap_or(false);
+            // Format: <nick>:<muted>  (IPv6-safe: addr içermez)
+            if let Some(colon) = entry.rfind(':') {
+                let nick = entry[..colon].trim();
+                let is_muted: bool = entry[colon + 1..].trim().parse().unwrap_or(false);
+                if nick == local_nick { continue; }
                 parsed.push(if is_muted {
                     format!("{} — Mikrofon Kapalı", nick)
                 } else {
                     nick.to_string()
                 });
-            } else if parts.len() >= 2 {
-                let is_muted: bool = parts.last().and_then(|s| s.parse().ok()).unwrap_or(false);
-                let addr_str = parts[..parts.len() - 1].join(":");
-                parsed.push(if is_muted { format!("{} — Mikrofon Kapalı", addr_str) } else { addr_str });
             }
         }
     } else {
-        // ── Eski Format (Backward Compat) ─────────────────────────────────────
-        let parts: Vec<&str> = list_content.splitn(2, ':').collect();
-        if parts.len() == 2 {
-            let host_muted: bool = parts[0].parse().unwrap_or(false);
-            parsed.push(if host_muted {
-                "Oda Sahibi (Host) — Mikrofon Kapalı".to_string()
-            } else {
-                "Oda Sahibi (Host)".to_string()
-            });
-            for entry in parts[1].split(',') {
-                if entry.is_empty() { continue; }
-                let sub: Vec<&str> = entry.rsplitn(2, ':').collect();
-                if sub.len() == 2 {
-                    let is_muted: bool = sub[0].parse().unwrap_or(false);
-                    parsed.push(if is_muted {
-                        format!("{} — Mikrofon Kapalı", sub[1])
-                    } else {
-                        sub[1].to_string()
-                    });
-                }
-            }
-        }
+        // Eski format fallback (sadece host muted bilgisi)
+        let host_muted: bool = list_content.splitn(2, ':').next()
+            .and_then(|s| s.parse().ok()).unwrap_or(false);
+        parsed.push(if host_muted {
+            "Oda Sahibi (Host) — Mikrofon Kapalı".to_string()
+        } else {
+            "Oda Sahibi (Host)".to_string()
+        });
     }
 
-    // Kendi girdiyi üste koy
     let self_entry = self_display(local_nick, local_muted);
     let mut final_list = vec![self_entry];
     final_list.extend(parsed);
@@ -685,7 +730,8 @@ fn parse_list_message(
 
 /// Tüm istemcilere güncel katılımcı listesini yayınlar.
 ///
-/// Protokol: `LIST:<host_muted>:<host_nick>|<ip:port:nick:muted,...>`
+/// Format: `LIST:<host_muted>:<host_nick>|<nick>:<muted>,...`
+/// (IPv6-safe: addr bilgisi taşınmaz)
 async fn broadcast_list(
     socket: &UdpSocket,
     clients: &HashMap<SocketAddr, ClientInfo>,
@@ -696,13 +742,14 @@ async fn broadcast_list(
     let mut display: Vec<String> = vec![self_display(host_nick, host_muted)];
     let mut entries: Vec<String> = Vec::new();
 
-    for (addr, info) in clients {
+    for (_addr, info) in clients {
         display.push(if info.is_muted {
             format!("{} — Mikrofon Kapalı", info.nick)
         } else {
             info.nick.clone()
         });
-        entries.push(format!("{}:{}:{}", addr, info.nick, info.is_muted));
+        // Sadece nick:muted — IPv6 adreslerindeki ':' parse'ı bozmaz
+        entries.push(format!("{}:{}", info.nick, info.is_muted));
     }
 
     *shared.lock().unwrap() = display;
